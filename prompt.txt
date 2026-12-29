@@ -16,7 +16,7 @@ How to explain:
 - Quote only the short phrase that changed, not the whole sentence.
 - Explain why in one brief, kind, precise sentence. Always explain in English, whatever the language of the text.
 
-"language" is the language of the text: "en", "de", "es", "pt" or "other".
+"language" is the name, in English, of the language of the text, such as "English", "German" or "Portuguese".
 
 Reply with this JSON object and nothing else:
-{"language": "en", "corrected": "the full corrected text", "notes": [{"wrong": "is come made by", "right": "is made by", "why": "Drop \"come\": it creates a double verb."}]}
+{"language": "English", "corrected": "the full corrected text", "notes": [{"wrong": "is come made by", "right": "is made by", "why": "Drop \"come\": it creates a double verb."}]}

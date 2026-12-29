@@ -1,5 +1,5 @@
 // Proofreader: select text in any language, press the shortcut, and it is corrected in place.
-// It then shows the text in English, German, Spanish and Portuguese, always in that order.
+// It can also translate the text into any list of languages, always in the order you choose.
 // Compatible with the C# 5 compiler that ships with Windows (csc.exe).
 using System;
 using System.Collections;
@@ -32,6 +32,11 @@ public class Config
     public string keep_model_loaded = "60m";
     public int popup_seconds = 25;
     public bool replace_automatically = false;
+    public string mode = "both"; // both, correct or translate
+    public string[] languages = { "English", "German", "Spanish", "Portuguese" };
+
+    public bool Corrects { get { return mode != "translate"; } }
+    public bool Translates { get { return mode != "correct" && languages != null && languages.Length > 0; } }
 
     public static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
     static string FilePath { get { return Path.Combine(Dir, "config.json"); } }
@@ -44,7 +49,10 @@ public class Config
 
     public void Save()
     {
-        string s = new JavaScriptSerializer().Serialize(this);
+        string s = new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
+            { "provider", provider }, { "mode", mode }, { "languages", languages }, { "replace_automatically", replace_automatically },
+            { "hotkey", hotkey }, { "popup_seconds", popup_seconds }, { "keep_model_loaded", keep_model_loaded },
+            { "ollama_model", ollama_model }, { "ollama_url", ollama_url }, { "openai_model", openai_model } });
         s = s.Replace("{\"", "{\r\n  \"").Replace(",\"", ",\r\n  \"").Replace("}", "\r\n}");
         File.WriteAllText(FilePath, s, new UTF8Encoding(false));
     }
@@ -113,9 +121,10 @@ public static class Ai
         throw new Exception("Ollama is running but has no local text model. Download a model or switch to OpenAI.");
     }
 
-    public static readonly string[] Codes = { "en", "de", "es", "pt" };
-    public static readonly string[] Names = { "English", "German", "Spanish", "Portuguese" };
-    public const int MaxTranslate = 2000;
+    public const int MaxLanguages = 12;
+
+    // More languages mean a longer answer, so the limit per text shrinks.
+    public static int MaxTranslate(Config c) { return 8000 / Math.Max(4, c.languages.Length); }
 
     static Dictionary<string, object> Map(params object[] kv)
     {
@@ -131,16 +140,17 @@ public static class Ai
         object note = Map("type", "object", "properties", Map("wrong", str, "right", str, "why", str), "required", new string[] { "wrong", "right", "why" });
         return Map("type", "object",
             "properties", Map(
-                "language", Map("type", "string", "enum", new string[] { "en", "de", "es", "pt", "other" }),
+                "language", str,
                 "corrected", str,
                 "notes", Map("type", "array", "maxItems", 5, "items", note)),
             "required", new string[] { "language", "corrected", "notes" });
     }
 
-    static object TranslationSchema()
+    static object TranslationSchema(string[] languages)
     {
-        object str = Map("type", "string");
-        return Map("type", "object", "properties", Map("en", str, "de", str, "es", str, "pt", str), "required", Codes);
+        Dictionary<string, object> props = new Dictionary<string, object>();
+        foreach (string l in languages) props[l] = Map("type", "string");
+        return Map("type", "object", "properties", props, "required", languages);
     }
 
     // CorretorIngles.exe --teste: corrects sample sentences through the same path as the shortcut and writes teste.log.
@@ -157,7 +167,7 @@ public static class Ai
             "Yo soy muy cansado hoy porque trabajé hasta tarde.",
             "Fazem dois anos que eu não falo com ele, mais queria falar."
         };
-        Config c = Config.Load(); c.provider = "ollama"; // the test never uses the paid API
+        Config c = Config.Load(); c.provider = "ollama"; c.languages = new string[] { "English", "German", "Spanish", "Portuguese" }; // the test never uses the paid API
         StringBuilder o = new StringBuilder();
         foreach (string t in cases)
         {
@@ -170,11 +180,18 @@ public static class Ai
             try
             {
                 string[] tr = Translate(r.Corrected, r.Language, c);
-                for (int i = 0; i < tr.Length; i++) o.AppendLine("     " + Names[i] + ": " + tr[i]);
+                for (int i = 0; i < tr.Length; i++) o.AppendLine("     " + c.languages[i] + ": " + tr[i]);
             }
             catch (Exception e) { o.AppendLine("     Translation ERROR: " + e.Message); }
             o.AppendLine("     [translation: " + w.Elapsed.TotalSeconds.ToString("0.0") + " s]");
         }
+        c.languages = new string[] { "French", "Italian", "Japanese", "European Portuguese" };
+        try
+        {
+            string[] other = Translate("I missed the bus, so I'll be late.", "", c);
+            for (int i = 0; i < other.Length; i++) o.AppendLine(c.languages[i] + ": " + other[i]);
+        }
+        catch (Exception e) { o.AppendLine("ERROR in the other languages: " + e.Message); }
         File.WriteAllText(Path.Combine(Config.Dir, "teste.log"), o.ToString(), Encoding.UTF8);
     }
 
@@ -186,7 +203,7 @@ public static class Ai
         Http(c.ollama_url + "/api/generate", new JavaScriptSerializer().Serialize(Map("model", PickLocalModel(c), "keep_alive", 0)), null, 15000);
     }
 
-    static string Ask(string promptFile, string text, object schema, int maxTokens, int timeoutMs, Config c, out string source)
+    static string Ask(string promptFile, Dictionary<string, object> input, object schema, int maxTokens, int timeoutMs, Config c, out string source)
     {
         string prompt = File.ReadAllText(Path.Combine(Config.Dir, promptFile), Encoding.UTF8);
         bool cloud = c.provider == "openai";
@@ -212,7 +229,7 @@ public static class Ai
         req["model"] = model;
         req["messages"] = new object[] {
             Map("role", "system", "content", prompt),
-            Map("role", "user", "content", new JavaScriptSerializer().Serialize(Map("text", text)))
+            Map("role", "user", "content", new JavaScriptSerializer().Serialize(input))
         };
         Dictionary<string, object> d;
         try { d = Obj(Http(url, new JavaScriptSerializer().Serialize(req), key, timeoutMs)); }
@@ -230,19 +247,27 @@ public static class Ai
     public static Result Correct(string text, Config c)
     {
         Result res = new Result();
-        try { Parse(Ask("prompt.txt", text, CorrectionSchema(), 600 + text.Length / 2, 180000, c, out res.Source), res); }
+        try { Parse(Ask("prompt.txt", Map("text", text), CorrectionSchema(), 600 + text.Length / 2, 180000, c, out res.Source), res); }
         catch (Exception e) { res.Error = e.Message; }
         return res;
     }
 
-    // Returns the translations in the fixed order of Codes. The text's own language repeats the corrected text.
+    // Returns the translations in the order of c.languages. The text's own language repeats the text.
     public static string[] Translate(string text, string language, Config c)
     {
         string src;
-        Dictionary<string, object> d = Json(Ask("prompt_traducao.txt", text, TranslationSchema(), 600 + text.Length * 2, 180000, c, out src));
-        string[] r = new string[Codes.Length];
-        for (int i = 0; i < r.Length; i++) r[i] = (Codes[i] == language ? text : Str(d, Codes[i])).Trim();
+        string[] langs = c.languages;
+        int max = Math.Min(5500, 300 + 100 * langs.Length + text.Length * langs.Length / 2);
+        Dictionary<string, object> d = Json(Ask("prompt_traducao.txt", Map("text", text, "languages", langs), TranslationSchema(langs), max, 180000, c, out src));
+        string[] r = new string[langs.Length];
+        for (int i = 0; i < r.Length; i++) r[i] = (string.Equals(langs[i], language, StringComparison.OrdinalIgnoreCase) ? text : Str(d, langs[i])).Trim();
         return r;
+    }
+
+    public static string SourceName(Config c)
+    {
+        if (c.provider == "openai") return "OpenAI, " + c.openai_model;
+        try { return "local, " + PickLocalModel(c); } catch (Exception) { return "local"; }
     }
 
     static Dictionary<string, object> Json(string content)
@@ -281,13 +306,26 @@ public static class Ai
 // Windows does not render flag emojis (only the letters), so the flags are drawn here.
 public static class Flags
 {
-    public static Bitmap Draw(string code, int w, int h)
+    // H = horizontal stripes, V = vertical stripes, X = Nordic cross (background, cross).
+    static readonly Dictionary<string, string> Stripes = new Dictionary<string, string> {
+        { "german", "H000000,DD0000,FFCE00" }, { "french", "V0055A4,FFFFFF,EF4135" }, { "italian", "V009246,FFFFFF,CE2B37" },
+        { "dutch", "HAE1C28,FFFFFF,21468B" }, { "polish", "HFFFFFF,DC143C" }, { "ukrainian", "H0057B7,FFD700" },
+        { "russian", "HFFFFFF,0039A6,D52B1E" }, { "romanian", "V002B7F,FCD116,CE1126" }, { "hungarian", "HCE2939,FFFFFF,477050" },
+        { "bulgarian", "HFFFFFF,00966E,D62612" }, { "indonesian", "HFF0000,FFFFFF" }, { "irish", "V169B62,FFFFFF,FF883E" },
+        { "swedish", "X006AA7,FECC00" }, { "danish", "XC8102E,FFFFFF" }, { "finnish", "XFFFFFF,002F6C" }
+    };
+
+    static Color Hex(string c) { return ColorTranslator.FromHtml("#" + c); }
+
+    public static Bitmap Draw(string language, int w, int h)
     {
+        string code = language.Trim().ToLowerInvariant();
         Bitmap b = new Bitmap(w, h);
         using (Graphics g = Graphics.FromImage(b))
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (code == "en") // United States
+            string stripes;
+            if (code == "english") // United States
             {
                 for (int i = 0; i < 7; i++) Band(g, i % 2 == 0 ? Color.FromArgb(191, 10, 48) : Color.White, w, h, i, 7);
                 float cw = w * 0.45f, ch = (float)Math.Round(h * 4 / 7f);
@@ -297,21 +335,37 @@ public static class Flags
                     for (int y = 0; y < 3; y++) for (int x = 0; x < 4; x++)
                         g.FillEllipse(white, cw * (x + 0.5f) / 4 - d / 2, ch * (y + 0.5f) / 3 - d / 2, d, d);
             }
-            else if (code == "de") // Germany
+            else if (code == "spanish") // Spain, civil flag without the coat of arms
             {
-                Band(g, Color.Black, w, h, 0, 3); Band(g, Color.FromArgb(221, 0, 0), w, h, 1, 3); Band(g, Color.FromArgb(255, 206, 0), w, h, 2, 3);
+                Fill(g, Hex("AA151B"), 0, 0, w, h);
+                Fill(g, Hex("F1BF00"), 0, h / 4, w, h - 2 * (h / 4));
             }
-            else if (code == "es") // Spain, civil flag without the coat of arms
-            {
-                Fill(g, Color.FromArgb(170, 21, 27), 0, 0, w, h);
-                Fill(g, Color.FromArgb(241, 191, 0), 0, h / 4, w, h - 2 * (h / 4));
-            }
-            else if (code == "pt") // Brazil
+            else if (code == "portuguese" || code == "brazilian portuguese") // Brazil
             {
                 Fill(g, Color.FromArgb(0, 151, 57), 0, 0, w, h);
                 using (Brush y = new SolidBrush(Color.FromArgb(254, 221, 0)))
                     g.FillPolygon(y, new PointF[] { new PointF(w * 0.08f, h / 2f), new PointF(w / 2f, h * 0.1f), new PointF(w * 0.92f, h / 2f), new PointF(w / 2f, h * 0.9f) });
                 Circle(g, Color.FromArgb(1, 33, 105), w / 2f, h / 2f, h * 0.22f);
+            }
+            else if (code == "japanese") { Fill(g, Color.White, 0, 0, w, h); Circle(g, Hex("BC002D"), w / 2f, h / 2f, h * 0.3f); }
+            else if (Stripes.TryGetValue(code, out stripes))
+            {
+                string[] c = stripes.Substring(1).Split(',');
+                for (int i = 0; i < c.Length; i++)
+                    if (stripes[0] == 'H') Band(g, Hex(c[i]), w, h, i, c.Length);
+                    else if (stripes[0] == 'V') { int x = w * i / c.Length; Fill(g, Hex(c[i]), x, 0, w * (i + 1) / c.Length - x, h); }
+                if (stripes[0] == 'X') // Nordic cross
+                {
+                    Fill(g, Hex(c[0]), 0, 0, w, h);
+                    Fill(g, Hex(c[1]), w * 0.3f, 0, h * 0.2f, h); Fill(g, Hex(c[1]), 0, h * 0.4f, w, h * 0.2f);
+                }
+            }
+            else // no flag available: a small badge with the first letters
+            {
+                Fill(g, Color.FromArgb(70, 75, 88), 0, 0, w, h);
+                using (Font f = new Font("Segoe UI", h * 0.62f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString((code.Length > 2 ? code.Substring(0, 2) : code).ToUpperInvariant(), f, Brushes.White, new RectangleF(-4, 0, w + 8, h + 1), sf);
             }
             using (Pen p = new Pen(Color.FromArgb(110, 115, 125))) g.DrawRectangle(p, 0, 0, w - 1, h - 1);
         }
@@ -439,6 +493,66 @@ public class Popup : Form
     }
 }
 
+public class SettingsForm : Form
+{
+    public SettingsForm(Config cfg, Action saved)
+    {
+        AutoScaleMode = AutoScaleMode.None; Font = new Font("Segoe UI", 9.5f);
+        float k; using (Graphics g = CreateGraphics()) k = g.DpiX / 96f;
+        Text = "Proofreader settings"; FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterScreen; TopMost = true; ClientSize = new Size((int)(390 * k), (int)(478 * k));
+
+        FlowLayoutPanel p = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding((int)(18 * k)) };
+        Controls.Add(p);
+        Font bold = new Font(Font, FontStyle.Bold);
+        Padding gap = new Padding(3, (int)(14 * k), 3, 3);
+
+        p.Controls.Add(new Label { Text = "When I press " + cfg.hotkey, Font = bold, AutoSize = true });
+        RadioButton both = new RadioButton { Text = "Correct and translate", AutoSize = true, Checked = cfg.mode != "correct" && cfg.mode != "translate" };
+        RadioButton correct = new RadioButton { Text = "Only correct", AutoSize = true, Checked = cfg.mode == "correct" };
+        RadioButton translate = new RadioButton { Text = "Only translate", AutoSize = true, Checked = cfg.mode == "translate" };
+        p.Controls.Add(both); p.Controls.Add(correct); p.Controls.Add(translate);
+
+        CheckBox auto = new CheckBox { Text = "Replace the text with the correction automatically", AutoSize = true, Checked = cfg.replace_automatically, Margin = gap };
+        p.Controls.Add(auto);
+
+        p.Controls.Add(new Label { Text = "Translate into", Font = bold, AutoSize = true, Margin = gap });
+        p.Controls.Add(new Label { Text = "One language per line, in English, in the order you want.\nYou can type any language, such as French or Catalan.", AutoSize = true });
+        TextBox langs = new TextBox { Multiline = true, AcceptsReturn = true, ScrollBars = ScrollBars.Vertical, Width = (int)(345 * k), Height = (int)(140 * k), Text = string.Join("\r\n", cfg.languages ?? new string[0]) };
+        p.Controls.Add(langs);
+
+        EventHandler sync = delegate { auto.Enabled = !translate.Checked; langs.Enabled = !correct.Checked; };
+        both.CheckedChanged += sync; correct.CheckedChanged += sync; translate.CheckedChanged += sync; sync(null, null);
+
+        FlowLayoutPanel row = new FlowLayoutPanel { AutoSize = true, Margin = gap };
+        Button save = new Button { Text = "Save", AutoSize = true }, cancel = new Button { Text = "Cancel", AutoSize = true };
+        row.Controls.Add(save); row.Controls.Add(cancel); p.Controls.Add(row);
+        cancel.Click += delegate { Close(); };
+        save.Click += delegate
+        {
+            List<string> list = ParseLanguages(langs.Text);
+            if (list.Count == 0 && !correct.Checked) { MessageBox.Show(this, "Add at least one language, or choose \"Only correct\".", Text); return; }
+            if (list.Count > Ai.MaxLanguages) { MessageBox.Show(this, "Use up to " + Ai.MaxLanguages + " languages.", Text); return; }
+            cfg.mode = correct.Checked ? "correct" : translate.Checked ? "translate" : "both";
+            cfg.replace_automatically = auto.Checked;
+            cfg.languages = list.ToArray();
+            saved(); Close();
+        };
+        CancelButton = cancel;
+    }
+
+    public static List<string> ParseLanguages(string text)
+    {
+        List<string> list = new List<string>();
+        foreach (string raw in text.Split('\n', ',', ';'))
+        {
+            string l = raw.Trim();
+            if (l != "" && !list.Exists(delegate (string x) { return string.Equals(x, l, StringComparison.OrdinalIgnoreCase); })) list.Add(l);
+        }
+        return list;
+    }
+}
+
 public class App : Form
 {
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
@@ -453,7 +567,8 @@ public class App : Form
     const int MaxChars = 6000;
     NotifyIcon tray = new NotifyIcon();
     Config cfg; bool busy; Popup popup;
-    ToolStripMenuItem miLocal, miOpenAi, miAuto, miReplace;
+    ToolStripMenuItem miLocal, miOpenAi, miAuto;
+    SettingsForm settings;
 
     [STAThread]
     static void Main(string[] args)
@@ -482,18 +597,19 @@ public class App : Form
         miLocal = new ToolStripMenuItem("Use Ollama (local)", null, delegate { SetProvider("ollama"); });
         miOpenAi = new ToolStripMenuItem("Use OpenAI (cloud)", null, delegate { SetProvider("openai"); });
         miAuto = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleAuto(); });
+        menu.Items.Add("Settings...", null, delegate
+        {
+            if (settings != null && !settings.IsDisposed) { settings.Activate(); return; }
+            settings = new SettingsForm(cfg, delegate { cfg.Save(); });
+            settings.Show(); settings.Activate();
+        });
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(miLocal); menu.Items.Add(miOpenAi); menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Edit correction prompt", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt.txt") + "\""); });
         menu.Items.Add("Edit translation prompt", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt_traducao.txt") + "\""); });
-        menu.Items.Add("Edit settings", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "config.json") + "\""); });
-        menu.Items.Add("Reload settings", null, delegate { Application.Restart(); });
-        miReplace = new ToolStripMenuItem("Replace automatically", null, delegate { cfg.replace_automatically = !cfg.replace_automatically; cfg.Save(); RefreshMenu(); });
-        menu.Items.Add("Free GPU memory now", null, delegate
-        {
-            try { Ai.Unload(cfg); Info("GPU memory freed", "The next correction will be slow while the model loads again."); }
-            catch (Exception e) { Info("Something went wrong", e.Message); }
-        });
-        menu.Items.Add(miReplace); menu.Items.Add(miAuto); menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Edit advanced settings", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "config.json") + "\""); });
+        menu.Items.Add("Reload advanced settings", null, delegate { Application.Restart(); });
+        menu.Items.Add(miAuto); menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, delegate { Application.Exit(); });
         tray.Icon = MakeIcon(); tray.ContextMenuStrip = menu; tray.Visible = true;
         Application.ApplicationExit += delegate { UnregisterHotKey(Handle, 1); tray.Visible = false; };
@@ -558,7 +674,6 @@ public class App : Form
     void RefreshMenu()
     {
         miOpenAi.Checked = cfg.provider == "openai"; miLocal.Checked = !miOpenAi.Checked;
-        miReplace.Checked = cfg.replace_automatically;
         using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
             miAuto.Checked = k != null && k.GetValue("CorretorIngles") != null;
         tray.Text = "Proofreader: " + (miOpenAi.Checked ? "OpenAI" : "Ollama");
@@ -635,6 +750,7 @@ public class App : Form
             if (text.Trim() == "") { Info("Nothing selected", "Select the text and press " + cfg.hotkey + " again."); Finish(); return; }
             if (text.Length > MaxChars) { Info("Text too long", "Select up to " + MaxChars + " characters at a time."); Finish(); return; }
 
+            if (!cfg.Corrects) { TranslateOnly(text.Trim()); Finish(); return; }
             Info("Correcting...", "Usually a few seconds, or a minute or two if the model is still loading. Keep the text selected.", 0);
             Thread t = new Thread(delegate ()
             {
@@ -676,18 +792,36 @@ public class App : Form
                 finally { Finish(); }
             });
         }
-        if (clean.Length > Ai.MaxTranslate) { Fill(p, r, clean, same, null, "Text too long to translate (up to " + Ai.MaxTranslate + " characters)."); p.Pop(); return; }
-        Fill(p, r, clean, same, null, "Translating..."); p.Pop();
+        StartTranslation(p, r, clean, same);
+    }
+
+    void TranslateOnly(string text)
+    {
+        if (!cfg.Translates) { Info("No languages selected", "Right-click the EN icon, open Settings and add a language."); return; }
+        StartTranslation(NewPopup("Translation", 0), null, text, true);
+    }
+
+    // r is null in translate-only mode. Fills the popup now and adds the translations when they arrive.
+    void StartTranslation(Popup p, Result r, string clean, bool same)
+    {
+        if (!cfg.Translates) { Fill(p, r, clean, same, null, null, null); p.Pop(); return; }
+        string[] langs = cfg.languages;
+        int max = Ai.MaxTranslate(cfg);
+        if (clean.Length > max) { Fill(p, r, clean, same, null, null, "Text too long to translate (up to " + max + " characters)."); p.Pop(); return; }
+        Fill(p, r, clean, same, null, null, "Translating..."); p.Pop();
 
         Thread t = new Thread(delegate ()
         {
             string[] tr = null; string err = null;
+            if (r == null) r = new Result { Source = Ai.SourceName(cfg), Corrected = null };
             try { tr = Ai.Translate(clean, r.Language, cfg); } catch (Exception e) { err = "Not translated: " + e.Message; }
             BeginInvoke((MethodInvoker)delegate
             {
                 if (p.IsDisposed) return;
-                p.Reset(cfg.popup_seconds + clean.Length / 5);
-                Fill(p, r, clean, same, tr, err); p.Pop();
+                int secs = cfg.popup_seconds + clean.Length / 5;
+                p.Reset(secs);
+                if (r.Corrected == null) p.CloseAfter(secs);
+                Fill(p, r, clean, same, langs, tr, err); p.Pop();
             });
         });
         t.IsBackground = true; t.Start();
@@ -708,10 +842,13 @@ public class App : Form
         return "Text replaced";
     }
 
-    public static void Fill(Popup p, Result r, string text, bool same, string[] tr, string status)
+    public static void Fill(Popup p, Result r, string text, bool same, string[] langs, string[] tr, string status)
     {
         Color gray = Color.FromArgb(205, 208, 215);
+        bool corrected = r != null && r.Corrected != null;
         if (!same) p.Add(text + "\n\n", Color.White, true);
+        if (corrected)
+        {
         foreach (Note n in r.Notes)
         {
             p.Add("✗ " + n.Wrong + "\n", Color.FromArgb(255, 150, 140), false);
@@ -719,14 +856,15 @@ public class App : Form
             p.Add(n.Why + "\n\n", gray, false);
         }
         if (r.Notes.Count == 0) p.Add(same ? "Nothing to correct.\n\n" : "Only typing or transcription fixes.\n\n", gray, false);
+        }
         if (tr != null)
             for (int i = 0; i < tr.Length; i++)
             {
-                p.AddFlag(Ai.Codes[i], Ai.Names[i], Color.FromArgb(140, 190, 255));
+                p.AddFlag(langs[i], langs[i], Color.FromArgb(140, 190, 255));
                 p.Add(tr[i] + "\n\n", Color.White, false);
             }
         if (status != null) p.Add(status + "\n\n", gray, false);
-        p.Add(r.Source, Color.FromArgb(150, 155, 165), false);
+        if (r != null) p.Add(r.Source, Color.FromArgb(150, 155, 165), false);
     }
 
     Popup NewPopup(string title, int secs)

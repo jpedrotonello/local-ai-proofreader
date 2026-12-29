@@ -1,18 +1,20 @@
 # Local AI Proofreader
 
-Select text in any Windows app, press **Ctrl+Alt+G**, and a language model running on your own GPU suggests a correction. A small popup explains each change and shows the text in English, German, Spanish and Portuguese. Click **Replace** to swap the selected text for the corrected version.
+Select text in any Windows app, press **Ctrl+Alt+G**, and a language model running on your own GPU corrects it, translates it into the languages you choose, or both. A small popup explains each correction. Click **Replace** to swap the selected text for the corrected version, or let the program do it automatically.
 
 By default the text never leaves your computer. The interface and the explanations are in English. Some file names are in Portuguese.
 
 ![Popup with a correction, its explanation and four translations](docs/preview.png)
 
-*Preview rendered with sample data.*
+![Settings window with the mode, automatic replacement and the list of languages](docs/settings.png)
+
+*Previews rendered with sample data.*
 
 ## Why
 
-I wanted to practice English and get back in touch with German while I write, and to learn from my mistakes instead of only having them fixed. I also wanted to use my own GPU instead of paying for API tokens. A side benefit is that the text stays on my computer.
+I wanted one shortcut that corrects my text and also translates it into the languages I choose, in any program. I also wanted to use my own GPU instead of paying for API tokens. A side benefit is that the text stays on my computer.
 
-Similar tools exist, such as [Writing Tools](https://github.com/theJayTea/WritingTools). This one does the correction, the explanation and the translations with a single shortcut.
+Similar tools exist, such as [Writing Tools](https://github.com/theJayTea/WritingTools). This one combines the correction, the explanation and the translations in a single shortcut.
 
 ## Requirements
 
@@ -32,9 +34,15 @@ If you already have other Ollama models, set `ollama_model` to `qwen3:8b` in `co
 
 Select some text and press **Ctrl+Alt+G**. Keep the text selected, read the suggestion and click **Replace** to accept it. You can also copy the corrected or the original text.
 
-To skip the review step, turn on **Replace automatically** in the menu below.
+Right-click the **EN** icon near the clock and open **Settings** to choose:
 
-Right-click the **EN** icon near the clock to edit the prompts, change settings, switch between Ollama and OpenAI, or start the program with Windows.
+- **Mode:** correct and translate, only correct, or only translate
+- **Automatic replacement:** swap the text without waiting for a click
+- **Languages:** up to 12, in any order, written in English, one per line. Quality depends on how well the model knows each language.
+
+The defaults are English, German, Spanish and Portuguese. Languages without a built-in flag show a small badge instead.
+
+The same menu lets you edit the prompts, free GPU memory, switch between Ollama and OpenAI, or start the program with Windows.
 
 OpenAI is optional. It reads the key from the `OPENAI_API_KEY` environment variable and sends the selected text to OpenAI. I have not tested that path against the real API yet.
 
@@ -43,7 +51,7 @@ OpenAI is optional. It reads the key from the `OPENAI_API_KEY` environment varia
 1. A global hotkey triggers a simulated Ctrl+C, and the previous clipboard content is restored afterwards.
 2. The first model call returns JSON with the detected language, the corrected text and up to five notes.
 3. The popup never takes keyboard focus, so the selection stays active. Clicking **Replace** pastes the corrected text over it.
-4. A second call translates the corrected text, so the translations never delay the correction.
+4. A second call translates the text, so the translations never delay the correction.
 
 | File | Purpose |
 | --- | --- |
@@ -67,7 +75,7 @@ Measured on an RTX 3070 with 8 GB, using nine short sentences in four languages:
 | Step | Time |
 | --- | --- |
 | Correction | 0.4 to 3.2 s |
-| Translation into four languages | 0.7 to 1.4 s |
+| Translation into four languages | 0.8 to 2.4 s |
 
 These times are with the model already loaded. Loading took 51 to 69 s on my computer.
 
@@ -78,7 +86,7 @@ The model runs fully on the GPU and takes 6.2 GB.
 - An 8B model makes mistakes. In the tests it missed "Fazem dois anos" (should be "Faz dois anos") and translated "so we have more time" into German with "damit", which expresses purpose instead of result.
 - It can make casual text more formal than intended.
 - Pasting replaces the selection as plain text, so formatting may be lost.
-- Corrections accept up to 6,000 characters and translations up to 2,000.
+- Corrections accept up to 6,000 characters and translations up to 2,000. The translation limit is lower with more than four languages.
 
 ## Credits
 
