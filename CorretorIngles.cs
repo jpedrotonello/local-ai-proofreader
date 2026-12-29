@@ -33,6 +33,7 @@ public class Config
     public int popup_seconds = 25;
     public bool replace_automatically = false;
     public string mode = "both"; // both, correct or translate
+    public int auto_translate_sentences = 2; // longer texts are translated only when you open a language
     public string[] languages = { "English", "German", "Spanish", "Portuguese" };
 
     public bool Corrects { get { return mode != "translate"; } }
@@ -50,7 +51,7 @@ public class Config
     public void Save()
     {
         string s = new JavaScriptSerializer().Serialize(new Dictionary<string, object> {
-            { "provider", provider }, { "mode", mode }, { "languages", languages }, { "replace_automatically", replace_automatically },
+            { "provider", provider }, { "mode", mode }, { "languages", languages }, { "auto_translate_sentences", auto_translate_sentences }, { "replace_automatically", replace_automatically },
             { "hotkey", hotkey }, { "popup_seconds", popup_seconds }, { "keep_model_loaded", keep_model_loaded },
             { "ollama_model", ollama_model }, { "ollama_url", ollama_url }, { "openai_model", openai_model } });
         s = s.Replace("{\"", "{\r\n  \"").Replace(",\"", ",\r\n  \"").Replace("}", "\r\n}");
@@ -123,8 +124,12 @@ public static class Ai
 
     public const int MaxLanguages = 12;
 
-    // More languages mean a longer answer, so the limit per text shrinks.
-    public static int MaxTranslate(Config c) { return 8000 / Math.Max(4, c.languages.Length); }
+    // Short texts are translated right away. Long ones wait for a click, so the GPU works only when needed.
+    public static bool IsShort(string text, Config c)
+    {
+        int sentences = System.Text.RegularExpressions.Regex.Matches(text.Trim(), @"[^.!?。！？\r\n]*\w[^.!?。！？\r\n]*(?:[.!?](?=\w)[^.!?。！？\r\n]*)*").Count;
+        return sentences <= c.auto_translate_sentences && text.Length <= 150 * c.auto_translate_sentences;
+    }
 
     static Dictionary<string, object> Map(params object[] kv)
     {
@@ -179,7 +184,7 @@ public static class Ai
             w.Restart();
             try
             {
-                string[] tr = Translate(r.Corrected, r.Language, c);
+                string[] tr = Translate(r.Corrected, r.Language, c.languages, c);
                 for (int i = 0; i < tr.Length; i++) o.AppendLine("     " + c.languages[i] + ": " + tr[i]);
             }
             catch (Exception e) { o.AppendLine("     Translation ERROR: " + e.Message); }
@@ -188,7 +193,7 @@ public static class Ai
         c.languages = new string[] { "French", "Italian", "Japanese", "European Portuguese" };
         try
         {
-            string[] other = Translate("I missed the bus, so I'll be late.", "", c);
+            string[] other = Translate("I missed the bus, so I'll be late.", "", c.languages, c);
             for (int i = 0; i < other.Length; i++) o.AppendLine(c.languages[i] + ": " + other[i]);
         }
         catch (Exception e) { o.AppendLine("ERROR in the other languages: " + e.Message); }
@@ -252,22 +257,15 @@ public static class Ai
         return res;
     }
 
-    // Returns the translations in the order of c.languages. The text's own language repeats the text.
-    public static string[] Translate(string text, string language, Config c)
+    // Returns the translations in the order of langs. The text's own language repeats the text.
+    public static string[] Translate(string text, string language, string[] langs, Config c)
     {
         string src;
-        string[] langs = c.languages;
         int max = Math.Min(5500, 300 + 100 * langs.Length + text.Length * langs.Length / 2);
         Dictionary<string, object> d = Json(Ask("prompt_traducao.txt", Map("text", text, "languages", langs), TranslationSchema(langs), max, 180000, c, out src));
         string[] r = new string[langs.Length];
         for (int i = 0; i < r.Length; i++) r[i] = (string.Equals(langs[i], language, StringComparison.OrdinalIgnoreCase) ? text : Str(d, langs[i])).Trim();
         return r;
-    }
-
-    public static string SourceName(Config c)
-    {
-        if (c.provider == "openai") return "OpenAI, " + c.openai_model;
-        try { return "local, " + PickLocalModel(c); } catch (Exception) { return "local"; }
     }
 
     static Dictionary<string, object> Json(string content)
@@ -386,6 +384,24 @@ public class QuietButton : Button
     public QuietButton() { SetStyle(ControlStyles.Selectable, false); }
 }
 
+// One language: flag, name, and a translation that opens and closes when you click the name.
+public class LanguageSection
+{
+    public readonly string Language;
+    public string Translation; // null until translated
+    public bool Open, Waiting;
+    public Label Name, Copy, Body;
+
+    public void Refresh()
+    {
+        Name.Text = (Open ? "▾ " : "▸ ") + Language;
+        Body.Text = Translation ?? (Waiting ? "Translating..." : "");
+        Body.Visible = Open; Copy.Visible = Open && Translation != null;
+    }
+
+    public LanguageSection(string language) { Language = language; }
+}
+
 public class Popup : Form
 {
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -394,36 +410,42 @@ public class Popup : Form
         get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x8 | 0x80; return p; } // does not steal focus
     }
 
-    RichTextBox box = new RichTextBox();
-    List<PictureBox> flags = new List<PictureBox>();
+    [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    static extern int SetWindowTheme(IntPtr h, string app, string ids);
+
+    FlowLayoutPanel content = new FlowLayoutPanel();
+    System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     float scale = 1;
+    int textWidth;
     Label head;
     FlowLayoutPanel bar;
     Button replace;
-    System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+    Font normal = new Font("Segoe UI", 10.5f), bold = new Font("Segoe UI", 10.5f, FontStyle.Bold), small = new Font("Segoe UI", 9f);
 
     public Popup(string title, int seconds)
     {
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
-        BackColor = Color.FromArgb(32, 34, 40); ForeColor = Color.White; Padding = new Padding(16);
+        BackColor = Color.FromArgb(32, 34, 40); ForeColor = Color.White;
         float k; using (Graphics g = CreateGraphics()) k = g.DpiX / 96f;
         scale = k;
-        Width = (int)(460 * k);
+        Padding = new Padding((int)(16 * k));
+        Width = (int)(470 * k);
+        textWidth = Width - 2 * Padding.Left - SystemInformation.VerticalScrollBarWidth - (int)(6 * k);
 
-        head = new Label { Text = title, Dock = DockStyle.Top, Height = (int)(30 * k), Font = new Font("Segoe UI", 10.5f, FontStyle.Bold) };
-        bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = (int)(38 * k), FlowDirection = FlowDirection.RightToLeft };
+        head = new Label { Text = title, Dock = DockStyle.Top, Height = (int)(30 * k), Font = bold };
+        bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = (int)(42 * k), FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(0, (int)(6 * k), 0, 0) };
         bar.Controls.Add(Btn("Close", k, delegate { Close(); }));
-        box.Dock = DockStyle.Fill; box.ReadOnly = true; box.BorderStyle = BorderStyle.None; box.BackColor = BackColor; box.ForeColor = ForeColor;
-        box.Font = new Font("Segoe UI", 10.5f); box.TabStop = false;
-        box.VScroll += delegate { PlaceFlags(); };
-        Controls.Add(box); Controls.Add(head); Controls.Add(bar);
+        content.Dock = DockStyle.Fill; content.FlowDirection = FlowDirection.TopDown; content.WrapContents = false; content.AutoScroll = true;
+        content.HandleCreated += delegate { try { SetWindowTheme(content.Handle, "DarkMode_Explorer", null); } catch (Exception) { } };
+        Controls.Add(content); Controls.Add(head); Controls.Add(bar);
         timer.Tick += delegate { if (!Bounds.Contains(Cursor.Position)) Close(); };
         if (seconds > 0) CloseAfter(seconds);
         FormClosed += delegate { timer.Dispose(); };
     }
 
     public void CloseAfter(int seconds) { timer.Stop(); timer.Interval = seconds * 1000; timer.Start(); }
+    public void StayOpen() { timer.Stop(); }
 
     public void AddButton(string t, Action a) { bar.Controls.Add(Btn(t, scale, delegate { a(); })); }
 
@@ -439,57 +461,50 @@ public class Popup : Form
     {
         head.Text = title;
         if (replace != null) replace.Visible = false;
-        CloseAfter(seconds);
+        if (seconds > 0) CloseAfter(seconds);
     }
 
     Button Btn(string t, float k, EventHandler h)
     {
-        Button b = new QuietButton { Text = t, AutoSize = true, Height = (int)(30 * k), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9f), TabStop = false };
+        Button b = new QuietButton { Text = t, AutoSize = true, Height = (int)(30 * k), FlatStyle = FlatStyle.Flat, Font = small, TabStop = false };
         b.FlatAppearance.BorderColor = Color.FromArgb(90, 95, 105);
         b.Click += h; return b;
     }
 
-    public void Add(string t, Color c, bool bold)
+    // Adds a paragraph. gap is the space below it.
+    public Label Add(string t, Color c, bool isBold, int gap)
     {
-        box.SelectionStart = box.TextLength; box.SelectionColor = c;
-        box.SelectionFont = new Font(box.Font, bold ? FontStyle.Bold : FontStyle.Regular);
-        box.AppendText(t);
+        Label l = new Label { Text = t, ForeColor = c, Font = isBold ? bold : normal, AutoSize = true, MaximumSize = new Size(textWidth, 0), UseMnemonic = false, Margin = new Padding(0, 0, 0, (int)(gap * scale)) };
+        content.Controls.Add(l); return l;
     }
 
-    // Language heading, with the flag to the left of the name.
-    public void AddFlag(string code, string name, Color c)
+    // The flag and the name are real controls in the same row, so they can never overlap the text.
+    public LanguageSection AddLanguage(string language, Action<LanguageSection> clicked)
     {
-        PictureBox f = new PictureBox { Image = Flags.Draw(code, (int)(24 * scale), (int)(16 * scale)), SizeMode = PictureBoxSizeMode.AutoSize, Tag = box.TextLength, Visible = false };
-        box.Controls.Add(f); flags.Add(f);
-        Add("         " + name + "\n", c, true);
+        LanguageSection sec = new LanguageSection(language);
+        FlowLayoutPanel row = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, (int)(3 * scale)), Cursor = Cursors.Hand };
+        PictureBox flag = new PictureBox { Image = Flags.Draw(language, (int)(24 * scale), (int)(16 * scale)), SizeMode = PictureBoxSizeMode.AutoSize, Margin = new Padding(0, (int)(3 * scale), (int)(8 * scale), 0) };
+        sec.Name = new Label { AutoSize = true, Font = bold, ForeColor = Color.FromArgb(140, 190, 255), UseMnemonic = false, Margin = new Padding(0) };
+        sec.Copy = new Label { Text = "Copy", AutoSize = true, Font = small, ForeColor = Color.FromArgb(150, 155, 165), Margin = new Padding((int)(10 * scale), (int)(2 * scale), 0, 0) };
+        row.Controls.Add(flag); row.Controls.Add(sec.Name); row.Controls.Add(sec.Copy);
+        content.Controls.Add(row);
+        sec.Body = Add("", Color.White, false, 12);
+        EventHandler toggle = delegate { clicked(sec); };
+        row.Click += toggle; flag.Click += toggle; sec.Name.Click += toggle;
+        sec.Copy.Click += delegate { if (sec.Translation != null && App.SetClip(sec.Translation)) sec.Copy.Text = "Copied"; };
+        sec.Refresh();
+        return sec;
     }
 
-    void PlaceFlags()
-    {
-        foreach (PictureBox f in flags)
-        {
-            Point p = box.GetPositionFromCharIndex((int)f.Tag);
-            f.Location = new Point(2, p.Y + (int)(2 * scale)); f.Visible = true;
-        }
-    }
-
-    public void Reset(int seconds)
-    {
-        foreach (PictureBox f in flags) { box.Controls.Remove(f); f.Image.Dispose(); f.Dispose(); }
-        flags.Clear();
-        box.Clear();
-        if (timer.Enabled) CloseAfter(seconds);
-    }
-
+    // Fits the height to the content, up to most of the screen. Longer content scrolls.
     public void Pop()
     {
-        Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        Size need = TextRenderer.MeasureText(box.Text + "\n", box.Font, new Size(Width - 60, 0), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-        Height = Math.Min(need.Height + Width / 4 + 20, area.Height * 4 / 5);
-        Location = new Point(area.Right - Width - 16, area.Bottom - Height - 16);
-        box.SelectionStart = 0;
+        Rectangle area = Screen.FromPoint(Visible ? new Point(Left + Width / 2, Top + Height / 2) : Cursor.Position).WorkingArea;
+        int need = 0;
+        foreach (Control c in content.Controls) if (c.Visible || !Visible) need += c.GetPreferredSize(new Size(textWidth, 0)).Height * (c is Label && c.Text == "" ? 0 : 1) + c.Margin.Vertical;
+        int h = Math.Min(need + head.Height + bar.Height + Padding.Vertical + (int)(8 * scale), area.Height * 4 / 5);
+        Bounds = new Rectangle(area.Right - Width - 16, area.Bottom - h - 16, Width, h);
         if (!Visible) Show();
-        PlaceFlags();
     }
 }
 
@@ -779,7 +794,7 @@ public class App : Form
         string title = same ? "Already looks good" : auto ? Paste(fixedText, win, false) : "Suggested correction";
 
         // While a replacement is waiting for your click, the popup stays open.
-        Popup p = NewPopup(title, same || auto ? cfg.popup_seconds : 0);
+        Popup p = NewPopup(title, same || auto ? cfg.popup_seconds + clean.Length / 5 : 0);
         if (!same)
         {
             p.AddButton("Copy original", delegate { SetClip(original); });
@@ -788,40 +803,71 @@ public class App : Form
             {
                 if (busy) return;
                 busy = true;
-                try { p.Done(Paste(fixedText, win, true), cfg.popup_seconds); }
+                try { p.Done(Paste(fixedText, win, true), Ai.IsShort(clean, cfg) ? cfg.popup_seconds : 0); }
                 finally { Finish(); }
             });
         }
-        StartTranslation(p, r, clean, same);
+        FillCorrection(p, r, clean, same);
+        ShowLanguages(p, clean, r.Language);
+        p.Add(r.Source, Dim, false, 0);
+        p.Pop();
     }
 
     void TranslateOnly(string text)
     {
         if (!cfg.Translates) { Info("No languages selected", "Right-click the EN icon, open Settings and add a language."); return; }
-        StartTranslation(NewPopup("Translation", 0), null, text, true);
+        Popup p = NewPopup("Translation", 0);
+        ShowLanguages(p, text, "");
+        p.Pop();
     }
 
-    // r is null in translate-only mode. Fills the popup now and adds the translations when they arrive.
-    void StartTranslation(Popup p, Result r, string clean, bool same)
+    // Short texts: every language opens and is translated at once. Long texts: each language waits for a click.
+    void ShowLanguages(Popup p, string text, string own)
     {
-        if (!cfg.Translates) { Fill(p, r, clean, same, null, null, null); p.Pop(); return; }
-        string[] langs = cfg.languages;
-        int max = Ai.MaxTranslate(cfg);
-        if (clean.Length > max) { Fill(p, r, clean, same, null, null, "Text too long to translate (up to " + max + " characters)."); p.Pop(); return; }
-        Fill(p, r, clean, same, null, null, "Translating..."); p.Pop();
+        if (!cfg.Translates) return;
+        bool all = Ai.IsShort(text, cfg);
+        List<LanguageSection> secs = new List<LanguageSection>();
+        if (!all) p.Add("Click a language to translate.", Gray, false, 8);
+        foreach (string l in cfg.languages)
+            secs.Add(p.AddLanguage(l, delegate (LanguageSection sec)
+            {
+                p.StayOpen();
+                sec.Open = !sec.Open;
+                if (sec.Open && sec.Translation == null && !sec.Waiting) Translate(p, text, own, new List<LanguageSection> { sec });
+                sec.Refresh(); p.Pop();
+            }));
+        if (!all) { p.StayOpen(); return; }
+        foreach (LanguageSection sec in secs) sec.Open = true;
+        Translate(p, text, own, secs);
+    }
+
+    void Translate(Popup p, string text, string own, List<LanguageSection> secs)
+    {
+        // The text's own language needs no translation.
+        foreach (LanguageSection sec in secs)
+        {
+            if (string.Equals(sec.Language, own, StringComparison.OrdinalIgnoreCase)) sec.Translation = text; else sec.Waiting = true;
+            sec.Refresh();
+        }
+        List<LanguageSection> todo = secs.FindAll(delegate (LanguageSection x) { return x.Waiting; });
+        if (todo.Count == 0) return;
+        string[] langs = todo.ConvertAll<string>(delegate (LanguageSection x) { return x.Language; }).ToArray();
 
         Thread t = new Thread(delegate ()
         {
             string[] tr = null; string err = null;
-            if (r == null) r = new Result { Source = Ai.SourceName(cfg), Corrected = null };
-            try { tr = Ai.Translate(clean, r.Language, cfg); } catch (Exception e) { err = "Not translated: " + e.Message; }
+            try { tr = Ai.Translate(text, own, langs, cfg); } catch (Exception e) { err = "Not translated: " + e.Message; }
             BeginInvoke((MethodInvoker)delegate
             {
                 if (p.IsDisposed) return;
-                int secs = cfg.popup_seconds + clean.Length / 5;
-                p.Reset(secs);
-                if (r.Corrected == null) p.CloseAfter(secs);
-                Fill(p, r, clean, same, langs, tr, err); p.Pop();
+                for (int i = 0; i < todo.Count; i++)
+                {
+                    todo[i].Waiting = false;
+                    if (tr != null) todo[i].Translation = tr[i];
+                    todo[i].Refresh();
+                    if (err != null) todo[i].Body.Text = err; // closing and opening the language tries again
+                }
+                p.Pop();
             });
         });
         t.IsBackground = true; t.Start();
@@ -842,29 +888,18 @@ public class App : Form
         return "Text replaced";
     }
 
-    public static void Fill(Popup p, Result r, string text, bool same, string[] langs, string[] tr, string status)
+    static readonly Color Gray = Color.FromArgb(205, 208, 215), Dim = Color.FromArgb(150, 155, 165);
+
+    public static void FillCorrection(Popup p, Result r, string text, bool same)
     {
-        Color gray = Color.FromArgb(205, 208, 215);
-        bool corrected = r != null && r.Corrected != null;
-        if (!same) p.Add(text + "\n\n", Color.White, true);
-        if (corrected)
+        if (!same) p.Add(text, Color.White, true, 14);
+        for (int i = 0; i < r.Notes.Count; i++)
         {
-        foreach (Note n in r.Notes)
-        {
-            p.Add("✗ " + n.Wrong + "\n", Color.FromArgb(255, 150, 140), false);
-            p.Add("✓ " + n.Right + "\n", Color.FromArgb(130, 225, 165), true);
-            p.Add(n.Why + "\n\n", gray, false);
+            p.Add("✗ " + r.Notes[i].Wrong, Color.FromArgb(255, 150, 140), false, 0);
+            p.Add("✓ " + r.Notes[i].Right, Color.FromArgb(130, 225, 165), true, 0);
+            p.Add(r.Notes[i].Why, Gray, false, 14);
         }
-        if (r.Notes.Count == 0) p.Add(same ? "Nothing to correct.\n\n" : "Only typing or transcription fixes.\n\n", gray, false);
-        }
-        if (tr != null)
-            for (int i = 0; i < tr.Length; i++)
-            {
-                p.AddFlag(langs[i], langs[i], Color.FromArgb(140, 190, 255));
-                p.Add(tr[i] + "\n\n", Color.White, false);
-            }
-        if (status != null) p.Add(status + "\n\n", gray, false);
-        if (r != null) p.Add(r.Source, Color.FromArgb(150, 155, 165), false);
+        if (r.Notes.Count == 0) p.Add(same ? "Nothing to correct." : "Only typing or transcription fixes.", Gray, false, 14);
     }
 
     Popup NewPopup(string title, int secs)
@@ -878,6 +913,6 @@ public class App : Form
     void Info(string title, string body, int secs)
     {
         Popup p = NewPopup(title, secs);
-        p.Add(body, Color.White, false); p.Pop();
+        p.Add(body, Color.White, false, 0); p.Pop();
     }
 }
