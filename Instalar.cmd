@@ -1,9 +1,9 @@
 @echo off
-rem Compila o CorretorIngles.cs com o compilador que ja vem no Windows e abre o programa.
+rem Compiles CorretorIngles.cs with the compiler that ships with Windows and opens the program.
 cd /d "%~dp0"
 set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if not exist "%CSC%" (
-  echo Nao encontrei o compilador do .NET Framework em %CSC%
+  echo Could not find the .NET Framework compiler at %CSC%
   pause
   exit /b 1
 )

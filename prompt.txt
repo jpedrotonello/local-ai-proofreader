@@ -14,7 +14,7 @@ How to correct:
 How to explain:
 - Add one note per real change, at most 5, most useful first. Include verb tense changes.
 - Quote only the short phrase that changed, not the whole sentence.
-- Explain why in one brief, kind, precise sentence. If the text is in English, explain in English. Otherwise, explain in Brazilian Portuguese.
+- Explain why in one brief, kind, precise sentence. Always explain in English, whatever the language of the text.
 
 "language" is the language of the text: "en", "de", "es", "pt" or "other".
 

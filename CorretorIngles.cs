@@ -1,6 +1,6 @@
-// Corretor de textos: selecione um texto em qualquer língua, aperte o atalho e ele é corrigido no lugar.
-// Depois mostra a tradução em inglês, alemão, espanhol e português, sempre nessa ordem.
-// Compatível com o compilador C# 5 que já vem no Windows (csc.exe).
+// Proofreader: select text in any language, press the shortcut, and it is corrected in place.
+// It then shows the text in English, German, Spanish and Portuguese, always in that order.
+// Compatible with the C# 5 compiler that ships with Windows (csc.exe).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -29,7 +29,9 @@ public class Config
     public string openai_model = "gpt-6-luna";
     public string ollama_model = "";
     public string ollama_url = "http://localhost:11434";
+    public string keep_model_loaded = "60m";
     public int popup_seconds = 25;
+    public bool replace_automatically = false;
 
     public static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
     static string FilePath { get { return Path.Combine(Dir, "config.json"); } }
@@ -79,7 +81,7 @@ public static class Ai
                 if (ed != null) detail = Str(ed, "message"); else if (err != null) detail = err.ToString();
             }
             catch (Exception) { }
-            throw new Exception("O serviço respondeu com erro: " + detail);
+            throw new Exception("The service returned an error: " + detail);
         }
     }
 
@@ -99,20 +101,20 @@ public static class Ai
         if (!string.IsNullOrEmpty(c.ollama_model)) return c.ollama_model;
         string tags;
         try { tags = Http(c.ollama_url + "/api/tags", null, null, 5000); }
-        catch (WebException) { throw new Exception("O Ollama não está rodando. Abra o Ollama ou mude para OpenAI no ícone perto do relógio."); }
+        catch (WebException) { throw new Exception("Ollama is not running. Open Ollama, or switch to OpenAI from the EN icon near the clock."); }
         foreach (object o in (IEnumerable)Obj(tags)["models"])
         {
             Dictionary<string, object> m = (Dictionary<string, object>)o;
             string n = Str(m, "name"), low = n.ToLowerInvariant();
-            // Ignora modelos de embedding e os que rodam na nuvem: aqui a promessa é ficar no computador.
+            // Skips embedding models and cloud-hosted ones: this path promises to stay on the computer.
             if (low.Contains("embed") || low.Contains("cloud") || Str(m, "remote_host") != "") continue;
             return n;
         }
-        throw new Exception("O Ollama está rodando, mas sem nenhum modelo local de texto. Baixe um modelo ou mude para OpenAI.");
+        throw new Exception("Ollama is running but has no local text model. Download a model or switch to OpenAI.");
     }
 
     public static readonly string[] Codes = { "en", "de", "es", "pt" };
-    public static readonly string[] Names = { "Inglês", "Alemão", "Espanhol", "Português" };
+    public static readonly string[] Names = { "English", "German", "Spanish", "Portuguese" };
     public const int MaxTranslate = 2000;
 
     static Dictionary<string, object> Map(params object[] kv)
@@ -122,7 +124,7 @@ public static class Ai
         return d;
     }
 
-    // Formatos rígidos da resposta: obrigam o modelo local a fechar o JSON e parar.
+    // Strict response formats: they force the local model to close the JSON and stop.
     static object CorrectionSchema()
     {
         object str = Map("type", "string");
@@ -141,7 +143,7 @@ public static class Ai
         return Map("type", "object", "properties", Map("en", str, "de", str, "es", str, "pt", str), "required", Codes);
     }
 
-    // CorretorIngles.exe --teste: corrige frases de exemplo pelo mesmo caminho do atalho e grava teste.log.
+    // CorretorIngles.exe --teste: corrects sample sentences through the same path as the shortcut and writes teste.log.
     public static void SelfTest()
     {
         string[] cases = {
@@ -155,13 +157,13 @@ public static class Ai
             "Yo soy muy cansado hoy porque trabajé hasta tarde.",
             "Fazem dois anos que eu não falo com ele, mais queria falar."
         };
-        Config c = Config.Load(); c.provider = "ollama"; // o teste nunca usa a API paga
+        Config c = Config.Load(); c.provider = "ollama"; // the test never uses the paid API
         StringBuilder o = new StringBuilder();
         foreach (string t in cases)
         {
             Stopwatch w = Stopwatch.StartNew(); Result r = Correct(t, c);
             o.AppendLine("[" + w.Elapsed.TotalSeconds.ToString("0.0") + " s, " + r.Language + "] " + t);
-            o.AppendLine("  => " + (r.Error != null ? "ERRO: " + r.Error : r.Corrected));
+            o.AppendLine("  => " + (r.Error != null ? "ERROR: " + r.Error : r.Corrected));
             foreach (Note n in r.Notes) o.AppendLine("     " + n.Wrong + " -> " + n.Right + " | " + n.Why);
             if (r.Error != null) continue;
             w.Restart();
@@ -170,10 +172,18 @@ public static class Ai
                 string[] tr = Translate(r.Corrected, r.Language, c);
                 for (int i = 0; i < tr.Length; i++) o.AppendLine("     " + Names[i] + ": " + tr[i]);
             }
-            catch (Exception e) { o.AppendLine("     ERRO na tradução: " + e.Message); }
-            o.AppendLine("     [tradução: " + w.Elapsed.TotalSeconds.ToString("0.0") + " s]");
+            catch (Exception e) { o.AppendLine("     Translation ERROR: " + e.Message); }
+            o.AppendLine("     [translation: " + w.Elapsed.TotalSeconds.ToString("0.0") + " s]");
         }
         File.WriteAllText(Path.Combine(Config.Dir, "teste.log"), o.ToString(), Encoding.UTF8);
+    }
+
+    // Loads the model and runs it once, because the first run after loading is slow too.
+    public static void WarmUp(Config c) { if (c.provider != "openai") Correct("Hello.", c); }
+
+    public static void Unload(Config c)
+    {
+        Http(c.ollama_url + "/api/generate", new JavaScriptSerializer().Serialize(Map("model", PickLocalModel(c), "keep_alive", 0)), null, 15000);
     }
 
     static string Ask(string promptFile, string text, object schema, int maxTokens, int timeoutMs, Config c, out string source)
@@ -186,7 +196,7 @@ public static class Ai
         {
             key = Environment.GetEnvironmentVariable("OPENAI_API_KEY", EnvironmentVariableTarget.User);
             if (string.IsNullOrEmpty(key)) key = Environment.GetEnvironmentVariable("OPENAI_API_KEY");
-            if (string.IsNullOrEmpty(key)) throw new Exception("Falta a chave: crie a variável de ambiente OPENAI_API_KEY no Windows.");
+            if (string.IsNullOrEmpty(key)) throw new Exception("Missing key: create the OPENAI_API_KEY environment variable in Windows.");
             key = key.Trim();
             url = "https://api.openai.com/v1/chat/completions"; model = c.openai_model;
             req["response_format"] = Map("type", "json_object");
@@ -195,8 +205,8 @@ public static class Ai
         {
             model = PickLocalModel(c); url = c.ollama_url + "/api/chat";
             req["stream"] = false; req["format"] = schema;
-            req["think"] = false; req["keep_alive"] = "10m"; // libera a placa de vídeo após 10 min sem uso
-            req["options"] = Map("num_ctx", 8192, "temperature", 0, "num_predict", maxTokens); // teto: nunca gera sem parar
+            req["think"] = false; req["keep_alive"] = c.keep_model_loaded; // loading is slow, so the model stays in GPU memory for a while
+            req["options"] = Map("num_ctx", 8192, "temperature", 0, "num_predict", maxTokens); // cap: never generates endlessly
         }
         source = cloud ? "OpenAI, " + model : "local, " + model;
         req["model"] = model;
@@ -208,9 +218,9 @@ public static class Ai
         try { d = Obj(Http(url, new JavaScriptSerializer().Serialize(req), key, timeoutMs)); }
         catch (WebException e)
         {
-            throw new Exception(e.Status == WebExceptionStatus.Timeout ? "Demorou demais para responder. Tente de novo." : "Não consegui conectar: " + e.Message);
+            throw new Exception(e.Status == WebExceptionStatus.Timeout ? "It took too long to respond. Try again." : "Could not connect: " + e.Message);
         }
-        if (Str(d, "done_reason") == "length") throw new Exception("O modelo se perdeu na resposta. Tente de novo ou selecione um trecho menor.");
+        if (Str(d, "done_reason") == "length") throw new Exception("The model lost track of the answer. Try again or select a shorter passage.");
         Dictionary<string, object> msg = cloud
             ? (Dictionary<string, object>)((Dictionary<string, object>)((object[])d["choices"])[0])["message"]
             : (Dictionary<string, object>)d["message"];
@@ -220,16 +230,16 @@ public static class Ai
     public static Result Correct(string text, Config c)
     {
         Result res = new Result();
-        try { Parse(Ask("prompt.txt", text, CorrectionSchema(), 600 + text.Length / 2, 60000, c, out res.Source), res); }
+        try { Parse(Ask("prompt.txt", text, CorrectionSchema(), 600 + text.Length / 2, 180000, c, out res.Source), res); }
         catch (Exception e) { res.Error = e.Message; }
         return res;
     }
 
-    // Devolve as traduções na ordem fixa de Codes. A língua do próprio texto repete o texto corrigido.
+    // Returns the translations in the fixed order of Codes. The text's own language repeats the corrected text.
     public static string[] Translate(string text, string language, Config c)
     {
         string src;
-        Dictionary<string, object> d = Json(Ask("prompt_traducao.txt", text, TranslationSchema(), 600 + text.Length * 2, 120000, c, out src));
+        Dictionary<string, object> d = Json(Ask("prompt_traducao.txt", text, TranslationSchema(), 600 + text.Length * 2, 180000, c, out src));
         string[] r = new string[Codes.Length];
         for (int i = 0; i < r.Length; i++) r[i] = (Codes[i] == language ? text : Str(d, Codes[i])).Trim();
         return r;
@@ -239,7 +249,7 @@ public static class Ai
     {
         int a = content.IndexOf('{'), b = content.LastIndexOf('}');
         try { return Obj(content.Substring(a, b - a + 1)); }
-        catch (Exception) { throw new Exception("A IA respondeu fora do formato esperado. Tente de novo."); }
+        catch (Exception) { throw new Exception("The AI replied in an unexpected format. Try again."); }
     }
 
     public static void Parse(string content, Result res)
@@ -247,7 +257,7 @@ public static class Ai
         Dictionary<string, object> d = Json(content);
         res.Language = Str(d, "language");
         res.Corrected = Str(d, "corrected");
-        if (res.Corrected.Trim() == "") throw new Exception("A IA não devolveu texto corrigido. Tente de novo.");
+        if (res.Corrected.Trim() == "") throw new Exception("The AI returned no corrected text. Try again.");
         object[] notes = d.ContainsKey("notes") ? d["notes"] as object[] : null;
         if (notes == null) return;
         foreach (object o in notes)
@@ -257,7 +267,7 @@ public static class Ai
         }
     }
 
-    // Mantém espaços e quebras de linha das pontas e o estilo de quebra de linha do Windows.
+    // Keeps leading and trailing whitespace and the original line-break style.
     public static string Fit(string original, string corrected)
     {
         string core = original.Trim();
@@ -268,7 +278,7 @@ public static class Ai
     }
 }
 
-// O Windows não mostra emojis de bandeira (só as letras), então elas são desenhadas aqui.
+// Windows does not render flag emojis (only the letters), so the flags are drawn here.
 public static class Flags
 {
     public static Bitmap Draw(string code, int w, int h)
@@ -277,7 +287,7 @@ public static class Flags
         using (Graphics g = Graphics.FromImage(b))
         {
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (code == "en") // Estados Unidos
+            if (code == "en") // United States
             {
                 for (int i = 0; i < 7; i++) Band(g, i % 2 == 0 ? Color.FromArgb(191, 10, 48) : Color.White, w, h, i, 7);
                 float cw = w * 0.45f, ch = (float)Math.Round(h * 4 / 7f);
@@ -287,17 +297,16 @@ public static class Flags
                     for (int y = 0; y < 3; y++) for (int x = 0; x < 4; x++)
                         g.FillEllipse(white, cw * (x + 0.5f) / 4 - d / 2, ch * (y + 0.5f) / 3 - d / 2, d, d);
             }
-            else if (code == "de") // Alemanha
+            else if (code == "de") // Germany
             {
                 Band(g, Color.Black, w, h, 0, 3); Band(g, Color.FromArgb(221, 0, 0), w, h, 1, 3); Band(g, Color.FromArgb(255, 206, 0), w, h, 2, 3);
             }
-            else if (code == "es") // Argentina
+            else if (code == "es") // Spain, civil flag without the coat of arms
             {
-                Color sky = Color.FromArgb(116, 172, 223);
-                Band(g, sky, w, h, 0, 3); Band(g, Color.White, w, h, 1, 3); Band(g, sky, w, h, 2, 3);
-                Circle(g, Color.FromArgb(246, 180, 14), w / 2f, h / 2f, h * 0.13f);
+                Fill(g, Color.FromArgb(170, 21, 27), 0, 0, w, h);
+                Fill(g, Color.FromArgb(241, 191, 0), 0, h / 4, w, h - 2 * (h / 4));
             }
-            else if (code == "pt") // Brasil
+            else if (code == "pt") // Brazil
             {
                 Fill(g, Color.FromArgb(0, 151, 57), 0, 0, w, h);
                 using (Brush y = new SolidBrush(Color.FromArgb(254, 221, 0)))
@@ -317,20 +326,29 @@ public static class Flags
     }
 }
 
+// A button that never takes keyboard focus, so the selection in the other window stays active.
+public class QuietButton : Button
+{
+    public QuietButton() { SetStyle(ControlStyles.Selectable, false); }
+}
+
 public class Popup : Form
 {
     protected override bool ShowWithoutActivation { get { return true; } }
     protected override CreateParams CreateParams
     {
-        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x8 | 0x80; return p; } // não rouba o foco
+        get { CreateParams p = base.CreateParams; p.ExStyle |= 0x08000000 | 0x8 | 0x80; return p; } // does not steal focus
     }
 
     RichTextBox box = new RichTextBox();
     List<PictureBox> flags = new List<PictureBox>();
     float scale = 1;
+    Label head;
+    FlowLayoutPanel bar;
+    Button replace;
     System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
 
-    public Popup(string title, int seconds, string original)
+    public Popup(string title, int seconds)
     {
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None; StartPosition = FormStartPosition.Manual;
@@ -339,26 +357,40 @@ public class Popup : Form
         scale = k;
         Width = (int)(460 * k);
 
-        Label head = new Label { Text = title, Dock = DockStyle.Top, Height = (int)(30 * k), Font = new Font("Segoe UI", 10.5f, FontStyle.Bold) };
-        FlowLayoutPanel bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = (int)(38 * k), FlowDirection = FlowDirection.RightToLeft };
-        bar.Controls.Add(Btn("Fechar", k, delegate { Close(); }));
-        if (original != null) bar.Controls.Add(Btn("Copiar original", k, delegate { App.SetClip(original); }));
+        head = new Label { Text = title, Dock = DockStyle.Top, Height = (int)(30 * k), Font = new Font("Segoe UI", 10.5f, FontStyle.Bold) };
+        bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = (int)(38 * k), FlowDirection = FlowDirection.RightToLeft };
+        bar.Controls.Add(Btn("Close", k, delegate { Close(); }));
         box.Dock = DockStyle.Fill; box.ReadOnly = true; box.BorderStyle = BorderStyle.None; box.BackColor = BackColor; box.ForeColor = ForeColor;
         box.Font = new Font("Segoe UI", 10.5f); box.TabStop = false;
         box.VScroll += delegate { PlaceFlags(); };
         Controls.Add(box); Controls.Add(head); Controls.Add(bar);
-        if (seconds > 0)
-        {
-            timer.Interval = seconds * 1000;
-            timer.Tick += delegate { if (!Bounds.Contains(Cursor.Position)) Close(); };
-            timer.Start();
-        }
+        timer.Tick += delegate { if (!Bounds.Contains(Cursor.Position)) Close(); };
+        if (seconds > 0) CloseAfter(seconds);
         FormClosed += delegate { timer.Dispose(); };
+    }
+
+    public void CloseAfter(int seconds) { timer.Stop(); timer.Interval = seconds * 1000; timer.Start(); }
+
+    public void AddButton(string t, Action a) { bar.Controls.Add(Btn(t, scale, delegate { a(); })); }
+
+    public void AddReplace(Action a)
+    {
+        replace = Btn("Replace", scale, delegate { a(); });
+        replace.BackColor = Color.FromArgb(30, 110, 90);
+        bar.Controls.Add(replace);
+    }
+
+    // Shows the outcome in the title and retires the Replace button.
+    public void Done(string title, int seconds)
+    {
+        head.Text = title;
+        if (replace != null) replace.Visible = false;
+        CloseAfter(seconds);
     }
 
     Button Btn(string t, float k, EventHandler h)
     {
-        Button b = new Button { Text = t, AutoSize = true, Height = (int)(30 * k), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9f), TabStop = false };
+        Button b = new QuietButton { Text = t, AutoSize = true, Height = (int)(30 * k), FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9f), TabStop = false };
         b.FlatAppearance.BorderColor = Color.FromArgb(90, 95, 105);
         b.Click += h; return b;
     }
@@ -370,7 +402,7 @@ public class Popup : Form
         box.AppendText(t);
     }
 
-    // Título de uma língua, com a bandeira à esquerda do nome.
+    // Language heading, with the flag to the left of the name.
     public void AddFlag(string code, string name, Color c)
     {
         PictureBox f = new PictureBox { Image = Flags.Draw(code, (int)(24 * scale), (int)(16 * scale)), SizeMode = PictureBoxSizeMode.AutoSize, Tag = box.TextLength, Visible = false };
@@ -392,7 +424,7 @@ public class Popup : Form
         foreach (PictureBox f in flags) { box.Controls.Remove(f); f.Image.Dispose(); f.Dispose(); }
         flags.Clear();
         box.Clear();
-        if (timer.Enabled) { timer.Stop(); timer.Interval = seconds * 1000; timer.Start(); }
+        if (timer.Enabled) CloseAfter(seconds);
     }
 
     public void Pop()
@@ -412,6 +444,7 @@ public class App : Form
     [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
     [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int k);
     [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
@@ -420,7 +453,7 @@ public class App : Form
     const int MaxChars = 6000;
     NotifyIcon tray = new NotifyIcon();
     Config cfg; bool busy; Popup popup;
-    ToolStripMenuItem miLocal, miOpenAi, miAuto;
+    ToolStripMenuItem miLocal, miOpenAi, miAuto, miReplace;
 
     [STAThread]
     static void Main(string[] args)
@@ -443,27 +476,35 @@ public class App : Form
     void Start()
     {
         try { cfg = Config.Load(); }
-        catch (Exception e) { cfg = new Config(); Info("Não li o config.json, usei o padrão", e.Message); }
+        catch (Exception e) { cfg = new Config(); Info("Could not read config.json, using defaults", e.Message); }
 
         ContextMenuStrip menu = new ContextMenuStrip();
-        miLocal = new ToolStripMenuItem("Usar Ollama (local)", null, delegate { SetProvider("ollama"); });
-        miOpenAi = new ToolStripMenuItem("Usar OpenAI (nuvem)", null, delegate { SetProvider("openai"); });
-        miAuto = new ToolStripMenuItem("Iniciar com o Windows", null, delegate { ToggleAuto(); });
+        miLocal = new ToolStripMenuItem("Use Ollama (local)", null, delegate { SetProvider("ollama"); });
+        miOpenAi = new ToolStripMenuItem("Use OpenAI (cloud)", null, delegate { SetProvider("openai"); });
+        miAuto = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleAuto(); });
         menu.Items.Add(miLocal); menu.Items.Add(miOpenAi); menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Editar prompt", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt.txt") + "\""); });
-        menu.Items.Add("Editar prompt de tradução", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt_traducao.txt") + "\""); });
-        menu.Items.Add("Editar configuração", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "config.json") + "\""); });
-        menu.Items.Add("Recarregar configuração", null, delegate { Application.Restart(); });
-        menu.Items.Add(miAuto); menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Sair", null, delegate { Application.Exit(); });
+        menu.Items.Add("Edit correction prompt", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt.txt") + "\""); });
+        menu.Items.Add("Edit translation prompt", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "prompt_traducao.txt") + "\""); });
+        menu.Items.Add("Edit settings", null, delegate { Process.Start("notepad.exe", "\"" + Path.Combine(Config.Dir, "config.json") + "\""); });
+        menu.Items.Add("Reload settings", null, delegate { Application.Restart(); });
+        miReplace = new ToolStripMenuItem("Replace automatically", null, delegate { cfg.replace_automatically = !cfg.replace_automatically; cfg.Save(); RefreshMenu(); });
+        menu.Items.Add("Free GPU memory now", null, delegate
+        {
+            try { Ai.Unload(cfg); Info("GPU memory freed", "The next correction will be slow while the model loads again."); }
+            catch (Exception e) { Info("Something went wrong", e.Message); }
+        });
+        menu.Items.Add(miReplace); menu.Items.Add(miAuto); menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Exit", null, delegate { Application.Exit(); });
         tray.Icon = MakeIcon(); tray.ContextMenuStrip = menu; tray.Visible = true;
         Application.ApplicationExit += delegate { UnregisterHotKey(Handle, 1); tray.Visible = false; };
         RefreshMenu();
 
         uint mod, vk;
-        if (!ParseHotkey(cfg.hotkey, out mod, out vk)) Info("Atalho inválido", "Não entendi o atalho \"" + cfg.hotkey + "\" no config.json.");
-        else if (!RegisterHotKey(Handle, 1, mod | 0x4000, vk)) Info("Atalho ocupado", "Outro programa já usa " + cfg.hotkey + ". Troque no config.json e recarregue.");
-        else Info("Corretor pronto", "Selecione um texto e aperte " + cfg.hotkey + ".\nEm uso: " + (cfg.provider == "openai" ? "OpenAI (nuvem)" : "Ollama (local)") + ". Para trocar, clique com o botão direito no ícone EN, perto do relógio.");
+        if (!ParseHotkey(cfg.hotkey, out mod, out vk)) Info("Invalid shortcut", "Could not understand the shortcut \"" + cfg.hotkey + "\" in config.json.");
+        else if (!RegisterHotKey(Handle, 1, mod | 0x4000, vk)) Info("Shortcut already in use", "Another program already uses " + cfg.hotkey + ". Change it in config.json and reload.");
+        else Info("Proofreader ready", "Select some text and press " + cfg.hotkey + ".\nUsing: " + (cfg.provider == "openai" ? "OpenAI (cloud)" : "Ollama (local)") + ". To switch, right-click the EN icon near the clock." + (cfg.provider == "openai" ? "" : "\nThe model is loading in the background. The first correction can take a minute or two."));
+        Config w = cfg;
+        Thread warm = new Thread(delegate () { Ai.WarmUp(w); }); warm.IsBackground = true; warm.Start();
     }
 
     static Icon MakeIcon()
@@ -501,7 +542,7 @@ public class App : Form
     void SetProvider(string p)
     {
         cfg.provider = p; cfg.Save(); RefreshMenu();
-        Info(p == "openai" ? "Usando OpenAI" : "Usando Ollama", p == "openai" ? "O texto selecionado será enviado para a OpenAI." : "O texto fica no seu computador.");
+        Info(p == "openai" ? "Using OpenAI" : "Using Ollama", p == "openai" ? "The selected text will be sent to OpenAI." : "The text stays on your computer.");
     }
 
     void ToggleAuto()
@@ -517,9 +558,10 @@ public class App : Form
     void RefreshMenu()
     {
         miOpenAi.Checked = cfg.provider == "openai"; miLocal.Checked = !miOpenAi.Checked;
+        miReplace.Checked = cfg.replace_automatically;
         using (Microsoft.Win32.RegistryKey k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RunKey))
             miAuto.Checked = k != null && k.GetValue("CorretorIngles") != null;
-        tray.Text = "Corretor de textos: " + (miOpenAi.Checked ? "OpenAI" : "Ollama");
+        tray.Text = "Proofreader: " + (miOpenAi.Checked ? "OpenAI" : "Ollama");
     }
 
     protected override void SetVisibleCore(bool v) { base.SetVisibleCore(false); }
@@ -548,7 +590,7 @@ public class App : Form
         return false;
     }
 
-    // Guarda os formatos comuns da área de transferência para devolver depois.
+    // Saves the common clipboard formats so they can be restored later.
     static DataObject Snapshot()
     {
         DataObject copy = new DataObject();
@@ -590,55 +632,57 @@ public class App : Form
             Pause(60);
             string text = GetClipboardSequenceNumber() != seq && Clipboard.ContainsText() ? Clipboard.GetText() : "";
             Restore(saved);
-            if (text.Trim() == "") { Info("Nada selecionado", "Selecione o texto e aperte " + cfg.hotkey + " de novo."); Finish(); return; }
-            if (text.Length > MaxChars) { Info("Texto longo demais", "Selecione até " + MaxChars + " caracteres por vez."); Finish(); return; }
+            if (text.Trim() == "") { Info("Nothing selected", "Select the text and press " + cfg.hotkey + " again."); Finish(); return; }
+            if (text.Length > MaxChars) { Info("Text too long", "Select up to " + MaxChars + " characters at a time."); Finish(); return; }
 
-            Info("Corrigindo...", "Pode levar alguns segundos. Deixe o texto selecionado.", 0);
+            Info("Correcting...", "Usually a few seconds, or a minute or two if the model is still loading. Keep the text selected.", 0);
             Thread t = new Thread(delegate ()
             {
                 Result r = Ai.Correct(text, cfg);
                 BeginInvoke((MethodInvoker)delegate
                 {
                     try { Apply(r, text, win); }
-                    catch (Exception e) { Info("Algo deu errado", e.Message); }
+                    catch (Exception e) { Info("Something went wrong", e.Message); }
                     finally { Finish(); }
                 });
             });
             t.IsBackground = true; t.Start();
         }
-        catch (Exception e) { if (saved != null) Restore(saved); Info("Algo deu errado", e.Message); Finish(); }
+        catch (Exception e) { if (saved != null) Restore(saved); Info("Something went wrong", e.Message); Finish(); }
     }
 
     void Finish() { busy = false; }
 
     void Apply(Result r, string original, IntPtr win)
     {
-        if (r.Error != null) { Info("Não corrigi", r.Error); return; }
+        if (r.Error != null) { Info("Not corrected", r.Error); return; }
         string fixedText = Ai.Fit(original, r.Corrected);
         bool same = fixedText.Replace("\r\n", "\n") == original.Replace("\r\n", "\n");
-        string title = "Texto corrigido";
-        if (same) title = "Já estava bom";
-        else if (GetForegroundWindow() != win || !WaitKeysUp())
-        {
-            SetClip(fixedText);
-            title = "Você mudou de janela: cole com Ctrl+V";
-        }
-        else
-        {
-            DataObject saved = Snapshot();
-            if (SetClip(fixedText)) { SendKeys.SendWait("^v"); Pause(500); Restore(saved); }
-            else title = "Não consegui colar: copie abaixo";
-        }
-
-        Popup p = NewPopup(title, cfg.popup_seconds, same ? null : original);
         string clean = fixedText.Trim();
-        if (clean.Length > Ai.MaxTranslate) { Fill(p, r, clean, same, null, "Texto longo demais para traduzir (até " + Ai.MaxTranslate + " caracteres)."); p.Pop(); return; }
-        Fill(p, r, clean, same, null, "Traduzindo..."); p.Pop();
+        bool auto = cfg.replace_automatically && !same;
+        string title = same ? "Already looks good" : auto ? Paste(fixedText, win, false) : "Suggested correction";
+
+        // While a replacement is waiting for your click, the popup stays open.
+        Popup p = NewPopup(title, same || auto ? cfg.popup_seconds : 0);
+        if (!same)
+        {
+            p.AddButton("Copy original", delegate { SetClip(original); });
+            p.AddButton("Copy corrected", delegate { SetClip(fixedText); });
+            if (!auto) p.AddReplace(delegate
+            {
+                if (busy) return;
+                busy = true;
+                try { p.Done(Paste(fixedText, win, true), cfg.popup_seconds); }
+                finally { Finish(); }
+            });
+        }
+        if (clean.Length > Ai.MaxTranslate) { Fill(p, r, clean, same, null, "Text too long to translate (up to " + Ai.MaxTranslate + " characters)."); p.Pop(); return; }
+        Fill(p, r, clean, same, null, "Translating..."); p.Pop();
 
         Thread t = new Thread(delegate ()
         {
             string[] tr = null; string err = null;
-            try { tr = Ai.Translate(clean, r.Language, cfg); } catch (Exception e) { err = "Não traduzi: " + e.Message; }
+            try { tr = Ai.Translate(clean, r.Language, cfg); } catch (Exception e) { err = "Not translated: " + e.Message; }
             BeginInvoke((MethodInvoker)delegate
             {
                 if (p.IsDisposed) return;
@@ -647,6 +691,21 @@ public class App : Form
             });
         });
         t.IsBackground = true; t.Start();
+    }
+
+    // Pastes over the selection and returns what happened, to show in the popup title.
+    static string Paste(string text, IntPtr win, bool returnToWindow)
+    {
+        if (returnToWindow && GetForegroundWindow() != win) { SetForegroundWindow(win); Pause(200); }
+        if (GetForegroundWindow() != win || !WaitKeysUp())
+        {
+            SetClip(text);
+            return "You switched windows: paste with Ctrl+V";
+        }
+        DataObject saved = Snapshot();
+        if (!SetClip(text)) return "Could not paste: copy it below";
+        SendKeys.SendWait("^v"); Pause(500); Restore(saved);
+        return "Text replaced";
     }
 
     public static void Fill(Popup p, Result r, string text, bool same, string[] tr, string status)
@@ -659,7 +718,7 @@ public class App : Form
             p.Add("✓ " + n.Right + "\n", Color.FromArgb(130, 225, 165), true);
             p.Add(n.Why + "\n\n", gray, false);
         }
-        if (r.Notes.Count == 0) p.Add(same ? "Nada para corrigir.\n\n" : "Só ajustes de digitação ou transcrição.\n\n", gray, false);
+        if (r.Notes.Count == 0) p.Add(same ? "Nothing to correct.\n\n" : "Only typing or transcription fixes.\n\n", gray, false);
         if (tr != null)
             for (int i = 0; i < tr.Length; i++)
             {
@@ -670,17 +729,17 @@ public class App : Form
         p.Add(r.Source, Color.FromArgb(150, 155, 165), false);
     }
 
-    Popup NewPopup(string title, int secs, string original)
+    Popup NewPopup(string title, int secs)
     {
         if (popup != null && !popup.IsDisposed) popup.Close();
-        popup = new Popup(title, secs, original);
+        popup = new Popup(title, secs);
         return popup;
     }
 
     void Info(string title, string body) { Info(title, body, 12); }
     void Info(string title, string body, int secs)
     {
-        Popup p = NewPopup(title, secs, null);
+        Popup p = NewPopup(title, secs);
         p.Add(body, Color.White, false); p.Pop();
     }
 }
